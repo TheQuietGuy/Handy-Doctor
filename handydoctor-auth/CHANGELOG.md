@@ -6,6 +6,23 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [2.0.0] — 2026-12-26
+
+### Changed
+- **New frontend** in `../frontend` (Svelte 5, TypeScript, Vite) replaces the single HTML file. Same navy and gold, new design.
+- An AI model can raise the matching guide's urgency but never lower it.
+- Interview questions can be answered "Not sure".
+- Guidance library rewritten. When no guide fits, the app says so and rounds up.
+- `PyJWT` replaces `python-jose`; packages upgraded; `python-multipart` and `aioredis` removed.
+
+### Fixed
+- Missed and wrongly silenced red flags, child rules without an age, and "better" cancelling an emergency.
+- Account deletion left checks and journal entries; the export left out checks.
+- Google sign-in takeover, sign-out that didn't sign out, code in emails, duplicate background jobs.
+- Production nginx, Docker and setup files. Full list: `../AUDIT.md`.
+
+---
+
 ## [1.2.0] — 2026-11-07
 
 ### Added

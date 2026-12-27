@@ -11,6 +11,10 @@ _ROUNDS = 12
 _MAX_BYTES = 72  # bcrypt ignores everything past 72 bytes
 
 
+# Hash of a random value nobody has: something to check against when there is no account.
+UNUSABLE_HASH = "$2b$12$iUvk8XWsxrjGcrSnHzveTuubPWQ97zrKhVhu28p9QJNwSt2cr5TTC"
+
+
 def _prep(plain: str) -> bytes:
     return plain.encode("utf-8")[:_MAX_BYTES]
 

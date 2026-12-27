@@ -55,3 +55,7 @@ Thumbs.db
 .idea/
 .vscode/
 *.iml
+dump.rdb
+
+# Built frontend (npm run build)
+www/

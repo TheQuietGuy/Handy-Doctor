@@ -43,8 +43,9 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
+import httpx
 import redis.asyncio as aioredis
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Response, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,10 +56,11 @@ from app.auth.jwt import (
     create_access_token,
     generate_refresh_token,
     generate_url_token,
+    hash_token,
     refresh_token_expires_at,
 )
 from app.auth.oauth import build_google_auth_url, exchange_google_code
-from app.auth.password import hash_password, verify_password
+from app.auth.password import UNUSABLE_HASH, hash_password, verify_password
 from app.auth.rate_limit import (
     clear_failed_attempts,
     is_locked_out,
@@ -68,6 +70,7 @@ from app.auth.rate_limit import (
 from app.config import settings
 from app.database import AsyncSessionLocal, get_db, get_redis
 from app.email.sender import (
+    in_background,
     send_data_export_email,
     send_deletion_confirmation_email,
     send_email_change_email,
@@ -127,7 +130,9 @@ _COOKIE_KWARGS = {
     "httponly": True,
     "secure": settings.cookie_secure,  # set COOKIE_SECURE=false only for http://localhost dev
     "samesite": "lax",
-    "path": "/api/accounts/token/refresh",
+    # Covers /logout too: with the narrower /token/refresh path the browser never sent the cookie
+    # there, so signing out left the token valid for 7 days.
+    "path": "/api/accounts",
 }
 _PW_RESET_EXPIRE_MINUTES = 15
 _EMAIL_VERIFY_EXPIRE_HOURS = settings.email_verification_expire_hours
@@ -205,7 +210,7 @@ async def register(
     user = User(
         email=email,
         full_name=body.full_name.strip(),
-        password_hash=hash_password(body.password),
+        password_hash=await asyncio.to_thread(hash_password, body.password),
         auth_provider=AuthProvider.local,
         date_of_birth=datetime(
             body.date_of_birth.year,
@@ -238,7 +243,7 @@ async def register(
     )
     await db.flush()
 
-    asyncio.create_task(send_verification_email(email, user.full_name, raw_token))
+    in_background(send_verification_email(email, user.full_name, raw_token))
 
     return RegisterResponse(message="Account created. Please verify your email.", user_id=user.id)
 
@@ -247,12 +252,11 @@ async def register(
 async def verify_email(
     body: VerifyEmailRequest,
     response: Response,
+    user_agent: Annotated[str, Header()] = "",
     db: AsyncSession = Depends(get_db),
 ) -> VerifyEmailResponse:
     """Activate account with the token from the verification email."""
-    from app.auth.jwt import _hash_token
-
-    token_hash = _hash_token(body.token)
+    token_hash = hash_token(body.token)
 
     result = await db.execute(
         select(EmailVerification)
@@ -275,14 +279,9 @@ async def verify_email(
     user.last_login_at = datetime.now(UTC)
     await db.flush()
 
-    access = create_access_token(user.id)
-    raw_refresh, refresh_hash = generate_refresh_token()
-    expires_at = refresh_token_expires_at()
-    db.add(RefreshToken(user_id=user.id, token_hash=refresh_hash, expires_at=expires_at))
-    _set_refresh_cookie(response, raw_refresh, expires_at)
-
+    pair = await _issue_token_pair(db, response, user, user_agent[:200])
     return VerifyEmailResponse(
-        message="Email verified. Welcome to HandyDoctor!", access_token=access
+        message="Email verified. Welcome to HandyDoctor!", access_token=pair.access_token
     )
 
 
@@ -311,7 +310,7 @@ async def resend_verification(
             expires_at=datetime.now(UTC) + timedelta(hours=_EMAIL_VERIFY_EXPIRE_HOURS),
         )
     )
-    asyncio.create_task(
+    in_background(
         send_verification_email(current_user.email, current_user.full_name, raw_token)
     )
     return MessageResponse(message="Verification email sent.")
@@ -340,15 +339,12 @@ async def login(
 
     user = await _get_user_by_email(db, email)
 
-    # Constant-time path — always do a verify to prevent timing attacks
-    correct = (
-        user is not None
-        and user.auth_provider == AuthProvider.local
-        and user.password_hash is not None
-        and verify_password(body.password, user.password_hash)
-    )
+    # Always run bcrypt, so response time doesn't reveal which emails have accounts.
+    # In a thread, because it takes about 0.2 s and would block every other request.
+    stored = user.password_hash if user and user.auth_provider == AuthProvider.local else None
+    correct = await asyncio.to_thread(verify_password, body.password, stored or UNUSABLE_HASH)
 
-    if not correct:
+    if not stored or not correct:
         await record_failed_attempt(redis, email)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid email or password.")
 
@@ -378,9 +374,7 @@ async def logout(
 ) -> MessageResponse:
     """Revoke the current refresh token and clear the cookie."""
     if hd_refresh_token:
-        from app.auth.jwt import _hash_token
-
-        token_hash = _hash_token(hd_refresh_token)
+        token_hash = hash_token(hd_refresh_token)
         await db.execute(delete(RefreshToken).where(RefreshToken.token_hash == token_hash))
     _clear_refresh_cookie(response)
     return MessageResponse(message="Logged out successfully.")
@@ -399,9 +393,7 @@ async def refresh_tokens(
     if not hd_refresh_token:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "No refresh token.")
 
-    from app.auth.jwt import _hash_token
-
-    token_hash = _hash_token(hd_refresh_token)
+    token_hash = hash_token(hd_refresh_token)
     now = datetime.now(UTC)
 
     result = await db.execute(
@@ -441,8 +433,9 @@ async def oauth_google_initiate(
 
 @router.get("/oauth/google/callback")
 async def oauth_google_callback(
-    code: str,
-    state: str,
+    code: str = "",  # both missing when the user cancels on Google's page
+    state: str = "",
+    user_agent: Annotated[str, Header()] = "",
     db: AsyncSession = Depends(get_db),
     redis: aioredis.Redis = Depends(get_redis),
 ) -> RedirectResponse:
@@ -453,7 +446,7 @@ async def oauth_google_callback(
     front = settings.frontend_url.rstrip("/")
     try:
         info = await exchange_google_code(redis, code, state)
-    except ValueError:
+    except (ValueError, httpx.HTTPError):
         return RedirectResponse(f"{front}/#oauth-error", status_code=status.HTTP_303_SEE_OTHER)
 
     email = info.email.lower()
@@ -481,6 +474,15 @@ async def oauth_google_callback(
         await db.flush()
         db.add(NotificationPrefs(user_id=user.id))
     else:
+        if not user.is_active:
+            return RedirectResponse(f"{front}/#oauth-error", status_code=status.HTTP_303_SEE_OTHER)
+        if not user.is_email_verified:
+            # Nobody proved they own this address until now, so whoever registered it first
+            # must not keep a working password or session.
+            user.password_hash = None
+            user.auth_provider = AuthProvider.google
+            user.is_email_verified = True
+            await db.execute(delete(RefreshToken).where(RefreshToken.user_id == user.id))
         # Link Google sub to an existing local account
         if user.google_sub is None:
             user.google_sub = info.sub
@@ -489,7 +491,7 @@ async def oauth_google_callback(
 
     user.last_login_at = datetime.now(UTC)
     redirect = RedirectResponse(f"{front}/#signed-in", status_code=status.HTTP_303_SEE_OTHER)
-    await _issue_token_pair(db, redirect, user)
+    await _issue_token_pair(db, redirect, user, user_agent[:200])
     return redirect
 
 
@@ -511,16 +513,13 @@ async def update_profile(
 ) -> User:
     if body.full_name is not None:
         current_user.full_name = body.full_name
-    if body.date_of_birth is not None:
-        current_user.date_of_birth = datetime(
-            body.date_of_birth.year,
-            body.date_of_birth.month,
-            body.date_of_birth.day,
-            tzinfo=UTC,
-        )
-    if body.gender is not None:
+    # Optional fields: sending null clears them, leaving them out keeps them.
+    if "date_of_birth" in body.model_fields_set:
+        dob = body.date_of_birth
+        current_user.date_of_birth = datetime(dob.year, dob.month, dob.day, tzinfo=UTC) if dob else None
+    if "gender" in body.model_fields_set:
         current_user.gender = body.gender
-    if body.country is not None:
+    if "country" in body.model_fields_set:
         current_user.country = body.country
     return current_user
 
@@ -570,7 +569,7 @@ async def change_email(
             expires_at=datetime.now(UTC) + timedelta(hours=_EMAIL_VERIFY_EXPIRE_HOURS),
         )
     )
-    asyncio.create_task(send_email_change_email(new_email, current_user.full_name, raw_token))
+    in_background(send_email_change_email(new_email, current_user.full_name, raw_token))
     return MessageResponse(message=f"Confirmation email sent to {new_email}.")
 
 
@@ -581,9 +580,7 @@ async def confirm_email_change(
     db: AsyncSession = Depends(get_db),
 ) -> MessageResponse:
     """Step 2: apply the new email address after the user clicks the link."""
-    from app.auth.jwt import _hash_token
-
-    token_hash = _hash_token(body.token)
+    token_hash = hash_token(body.token)
 
     result = await db.execute(
         select(EmailVerification)
@@ -606,7 +603,7 @@ async def confirm_email_change(
     current_user.email = current_user.pending_email
     current_user.pending_email = None
 
-    asyncio.create_task(
+    in_background(
         send_security_alert_email(
             current_user.email, current_user.full_name, "Email address changed"
         )
@@ -631,7 +628,7 @@ async def change_password(
     # Revoke all refresh tokens (force re-login everywhere)
     await db.execute(delete(RefreshToken).where(RefreshToken.user_id == current_user.id))
 
-    asyncio.create_task(
+    in_background(
         send_security_alert_email(current_user.email, current_user.full_name, "Password changed")
     )
     return MessageResponse(message="Password updated. All sessions have been signed out.")
@@ -746,7 +743,7 @@ async def forgot_password(
                 expires_at=datetime.now(UTC) + timedelta(minutes=_PW_RESET_EXPIRE_MINUTES),
             )
         )
-        asyncio.create_task(send_password_reset_email(user.email, user.full_name, raw_token))
+        in_background(send_password_reset_email(user.email, user.full_name, raw_token))
     return MessageResponse(
         message="If an account with that email exists, a reset link has been sent."
     )
@@ -757,9 +754,7 @@ async def reset_password(
     body: ResetPasswordRequest,
     db: AsyncSession = Depends(get_db),
 ) -> MessageResponse:
-    from app.auth.jwt import _hash_token
-
-    token_hash = _hash_token(body.token)
+    token_hash = hash_token(body.token)
 
     result = await db.execute(
         select(PasswordResetToken)
@@ -783,7 +778,7 @@ async def reset_password(
     # Revoke all sessions after password reset
     await db.execute(delete(RefreshToken).where(RefreshToken.user_id == user.id))
 
-    asyncio.create_task(
+    in_background(
         send_security_alert_email(user.email, user.full_name, "Password reset successfully")
     )
     return MessageResponse(message="Password reset successfully. Please sign in again.")
@@ -803,26 +798,23 @@ async def request_deletion(
         ):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Incorrect password.")
 
-    # Check if already queued
+    # One row per user: a cancelled request is reused, not inserted again.
     result = await db.execute(
-        select(AccountDeletion).where(
-            AccountDeletion.user_id == current_user.id,
-            AccountDeletion.cancelled_at.is_(None),
-            AccountDeletion.completed_at.is_(None),
-        )
+        select(AccountDeletion).where(AccountDeletion.user_id == current_user.id)
     )
-    existing = result.scalar_one_or_none()
-    if existing:
+    deletion = result.scalar_one_or_none()
+    if deletion and deletion.cancelled_at is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "Deletion already requested.")
 
     now = datetime.now(UTC)
     execute_after = now + timedelta(days=settings.account_deletion_grace_days)
 
-    deletion = AccountDeletion(
-        user_id=current_user.id,
-        execute_after=execute_after,
-    )
-    db.add(deletion)
+    if deletion is None:
+        deletion = AccountDeletion(user_id=current_user.id)
+        db.add(deletion)
+    deletion.requested_at = now
+    deletion.execute_after = execute_after
+    deletion.cancelled_at = None
     await db.flush()
 
     db.add(
@@ -833,7 +825,7 @@ async def request_deletion(
         )
     )
 
-    asyncio.create_task(
+    in_background(
         send_deletion_confirmation_email(
             current_user.email,
             current_user.full_name,
@@ -908,30 +900,14 @@ async def export_my_data(
         )
     )
 
-    asyncio.create_task(
-        send_data_export_email(
-            to=current_user.email,
-            full_name=current_user.full_name,
-            json_payload=export_json,
-            is_deletion_export=False,
-        )
-    )
+    user_id, email, name = current_user.id, current_user.email, current_user.full_name
 
-    # Fire-and-forget audit update once email is confirmed sent
-    async def _mark_sent() -> None:
-        async with AsyncSessionLocal() as audit_db:
-            audit_db.add(
-                AuditLog.record(
-                    AuditEvent.data_export_sent,
-                    user_id=current_user.id,
-                    detail=f"Export emailed to {current_user.email}",
-                )
-            )
-            await audit_db.commit()
+    async def _send_export() -> None:
+        if await send_data_export_email(to=email, full_name=name, json_payload=export_json):
+            async with AsyncSessionLocal() as audit_db:
+                audit_db.add(AuditLog.record(AuditEvent.data_export_sent, user_id=user_id))
+                await audit_db.commit()
 
-    asyncio.create_task(_mark_sent())
+    in_background(_send_export())
 
-    return MessageResponse(
-        message=f"Your data export has been sent to {current_user.email}. "
-        "Check your inbox within a few minutes."
-    )
+    return MessageResponse(message=f"We're emailing your data to {email}. It should arrive in a few minutes.")

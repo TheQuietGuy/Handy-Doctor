@@ -11,7 +11,7 @@ Thanks for considering a contribution. This guide covers everything you need to 
 - `openssl` (for RSA key generation)
 - `git`
 
-Optional (for real RAG embeddings):
+Optional (for the guideline importer, not used by the app yet):
 - An [OpenAI API key](https://platform.openai.com)
 
 ---
@@ -83,7 +83,7 @@ The CI pipeline (`.github/workflows/ci.yml`) runs the same checks on every push.
 handydoctor/
 ├── app/
 │   ├── auth/             JWT, OAuth, rate limiting, password hashing
-│   ├── chat/             Chat session models, RAG pipeline (ai/), router
+│   ├── chat/             Chat session models, answer pipeline (ai/), router
 │   │   └── ai/           retrieval.py, pipeline.py, triage.py
 │   ├── email/            Transactional email sender (Resend)
 │   ├── gdpr/             GDPR deletion worker and APScheduler

@@ -1,5 +1,3 @@
-version: "3.9"
-
 # ── Development docker-compose ─────────────────────────────────────────────────
 # Spins up the full stack locally:
 #   postgres  — primary database

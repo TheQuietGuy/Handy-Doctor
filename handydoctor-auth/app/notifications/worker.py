@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.orm import selectinload
 
 from app.chat.models import ChatMessage, ChatSession, MessageRole, Severity
@@ -21,6 +21,14 @@ SESSION_QUIET_MINUTES = 30
 FOLLOWUP_MIN_HOURS = 48
 FOLLOWUP_MAX_HOURS = 120
 BATCH_SIZE = 50
+SUMMARY_MAX_HOURS = 120  # older sessions are never summarised, so a backlog cannot flood inboxes
+
+
+def _not_logged(kind: NotificationType):
+    """Leave out handled sessions in SQL.  Otherwise they fill the batch and newer ones never get a turn."""
+    return ~exists().where(
+        NotificationLog.session_id == ChatSession.id, NotificationLog.notification_type == kind
+    )
 
 
 def _dominant_severity(messages: list[ChatMessage]) -> str:
@@ -38,9 +46,14 @@ async def run_session_summaries() -> None:
         cutoff = datetime.now(UTC) - timedelta(minutes=SESSION_QUIET_MINUTES)
         result = await db.execute(
             select(ChatSession)
-            .where(ChatSession.message_count >= 2, ChatSession.updated_at <= cutoff)
+            .where(
+                ChatSession.message_count >= 2,
+                ChatSession.updated_at <= cutoff,
+                ChatSession.updated_at >= cutoff - timedelta(hours=SUMMARY_MAX_HOURS),
+                _not_logged(NotificationType.session_summary),
+            )
             .options(selectinload(ChatSession.messages))
-            .order_by(ChatSession.updated_at.desc())
+            .order_by(ChatSession.updated_at)
             .limit(BATCH_SIZE)
         )
         sessions = result.scalars().all()
@@ -54,7 +67,7 @@ async def run_session_summaries() -> None:
 
 async def _maybe_send_summary(session: ChatSession) -> None:
     async with AsyncSessionLocal() as db:
-        exists = (
+        already = (
             await db.execute(
                 select(NotificationLog).where(
                     NotificationLog.session_id == session.id,
@@ -62,7 +75,7 @@ async def _maybe_send_summary(session: ChatSession) -> None:
                 )
             )
         ).scalar_one_or_none()
-        if exists:
+        if already:
             return
 
         user = (
@@ -139,9 +152,10 @@ async def run_followup_reminders() -> None:
                 ChatSession.message_count >= 2,
                 ChatSession.updated_at <= min_age,
                 ChatSession.updated_at >= max_age,
+                _not_logged(NotificationType.followup_reminder),
             )
             .options(selectinload(ChatSession.messages))
-            .order_by(ChatSession.updated_at.desc())
+            .order_by(ChatSession.updated_at)
             .limit(BATCH_SIZE)
         )
         sessions = result.scalars().all()
@@ -155,7 +169,7 @@ async def run_followup_reminders() -> None:
 
 async def _maybe_send_followup(session: ChatSession) -> None:
     async with AsyncSessionLocal() as db:
-        exists = (
+        already = (
             await db.execute(
                 select(NotificationLog).where(
                     NotificationLog.session_id == session.id,
@@ -163,7 +177,7 @@ async def _maybe_send_followup(session: ChatSession) -> None:
                 )
             )
         ).scalar_one_or_none()
-        if exists:
+        if already:
             return
 
         messages = (

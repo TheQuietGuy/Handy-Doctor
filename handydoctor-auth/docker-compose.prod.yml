@@ -1,5 +1,3 @@
-version: "3.9"
-
 # ══════════════════════════════════════════════════════════════════════════════
 # HandyDoctor — Production docker-compose
 # ══════════════════════════════════════════════════════════════════════════════
@@ -18,7 +16,7 @@ version: "3.9"
 #   2. Keys:  run scripts/generate-keys.sh
 #   3. Env:   copy .env.production.example → .env.production and fill in values
 #   4. SSL:   run scripts/setup.sh (handles initial Certbot issuance)
-#   5. HTML:  place the frontend handydoc_frontend.html at ./www/index.html
+#   5. Web:   cd ../frontend && npm ci && npm run build   (writes to handydoctor-auth/www)
 #
 # Quick start (after prerequisites)
 # ──────────────────────────────────
@@ -34,6 +32,8 @@ services:
   # ── Nginx ────────────────────────────────────────────────────────────────
   nginx:
     image: nginx:1.27-alpine
+    # Reload twice a day so renewed certificates are picked up before the old one expires
+    command: ["/bin/sh", "-c", "while :; do sleep 12h; nginx -s reload; done & exec nginx -g 'daemon off;'"]
     restart: unless-stopped
     ports:
       - "80:80"
@@ -137,6 +137,7 @@ services:
       TRUST_PROXY:          "true"
     networks:
       - internal
+      - public          # outbound only (email, Google sign-in, OpenAI); no port is published
     expose:
       - "8000"
     depends_on:
@@ -145,9 +146,7 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: >
-        ["CMD-SHELL",
-         "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 20s
       timeout: 8s
       start_period: 30s

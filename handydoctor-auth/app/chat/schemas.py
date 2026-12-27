@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.chat.ai.interview import answered
+
 
 class _ORM(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -27,6 +29,8 @@ class InterviewContext(BaseModel):
     severity: Literal["mild", "moderate", "severe"] | None = None
     red_flags: dict[str, bool] = Field(default_factory=dict, max_length=20)
     pregnant: bool | None = None
+    unsure: list[str] = Field(default_factory=list, max_length=20)  # questions answered "not sure"
+    background: str | None = Field(default=None, max_length=500)  # medicines, allergies, conditions
 
 
 class SendMessageRequest(BaseModel):
@@ -70,6 +74,7 @@ class ChatMessageOut(_ORM):
     care_level: str | None = None
     reasons: list[dict] = []
     context: dict | None = None
+    answers: list[dict] = []  # warning-sign questions with their wording, for the GP summary
 
     @classmethod
     def from_orm_with_citations(cls, msg) -> "ChatMessageOut":
@@ -91,7 +96,8 @@ class ChatMessageOut(_ORM):
             feedback=getattr(msg, "feedback", None),
             care_level=_care_level(msg),
             reasons=_loads(getattr(msg, "triage_reasons", None), []),
-            context=_loads(getattr(msg, "context", None), None),
+            context=(ctx := _loads(getattr(msg, "context", None), None)),
+            answers=answered(ctx),
         )
 
 

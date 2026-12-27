@@ -1,13 +1,13 @@
 # 🤚 HandyDoctor
 
-> AI-powered medical triage grounded in NHS, NICE, and WHO clinical guidelines.
+> Tells people in the UK how urgent a symptom is and where to get help.
 
 [![CI](https://github.com/your-org/handydoctor/actions/workflows/ci.yml/badge.svg)](https://github.com/your-org/handydoctor/actions/workflows/ci.yml)
 [![Coverage](https://codecov.io/gh/your-org/handydoctor/branch/main/graph/badge.svg)](https://codecov.io/gh/your-org/handydoctor)
 [![Python](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-HandyDoctor is a full-stack medical triage web application. Users describe their symptoms in plain English; a RAG (Retrieval-Augmented Generation) pipeline retrieves the most relevant passages from indexed NHS, NICE, and WHO clinical guidelines, then generates a cited, severity-tagged response. Every response includes a triage badge (✅ Self-care · ⚠️ See a GP · 🚨 Call 999) and links to the source guidelines.
+Users describe a symptom, answer a few questions, and get one of five answers: look after yourself at home, ask a pharmacist, contact a GP, get help today, or call 999. Fixed safety rules set the lowest level. The advice comes from a small built-in library written for this project, with links to the matching NHS pages. It is not a diagnosis and has not been clinically validated.
 
 ---
 
@@ -34,40 +34,36 @@ Browser (SPA)
      │
      ▼
   Nginx  ──── Let's Encrypt TLS
-     │        Static HTML serving
+     │        Serves the built frontend (www/)
      │        Connection-level rate limiting
      │
      ▼
 FastAPI (Python 3.12)
      │
      ├── Auth          RS256 JWT · bcrypt · Google OAuth 2.0 PKCE
-     ├── Chat API      Session CRUD · RAG pipeline
+     ├── Chat API      Interview · safety rules · answers
      ├── Admin API     Dashboard · user management · audit log
      ├── Rate limiter  Sliding-window per-IP/per-user (Redis)
      ├── GDPR worker   APScheduler · deletion grace period
      └── Notif worker  Session summaries · follow-up reminders
           │
-          ├── PostgreSQL 16   Primary database (8 tables, 5 migrations)
+          ├── PostgreSQL 16   Primary database (migrations 0001 to 0007)
           ├── Redis 7         Rate limiting · refresh token store
-          ├── Chroma          Vector store (optional — MockRetriever fallback)
+          ├── OpenAI          Optional: rewrites the library text
           └── Resend          Transactional email delivery
 ```
 
-### RAG pipeline
+### How an answer is made
 
 ```
-User query
+User text + interview answers
   │
-  ├─→ Emergency keyword check (instant 999 response, no LLM)
-  │
-  ├─→ Retrieval: embed query → top-k cosine search in Chroma
-  │         (falls back to keyword-scored MockRetriever)
-  │
-  ├─→ Augment: build prompt with retrieved NHS/NICE/WHO passages
-  │
-  ├─→ Generate: GPT-4o-mini (falls back to mock generator)
-  │
-  └─→ Classify: triage severity from response content → badge
+  ├─→ Crisis or emergency words → fixed answer, straight away
+  ├─→ Safety rules set the lowest allowed level
+  ├─→ Find the matching guide in the built-in library
+  │      no match, or a baby under 1 → rules only, rounded up
+  ├─→ Library text (or OpenAI, if OPENAI_API_KEY is set; the user's text is then sent to OpenAI)
+  └─→ Final level = the higher of the rules and the guide
 ```
 
 ---
@@ -77,8 +73,8 @@ User query
 **Prerequisites:** Python 3.12, Docker Compose v2, openssl
 
 ```bash
-git clone https://github.com/your-org/handydoctor.git
-cd handydoctor
+git clone https://github.com/TheQuietGuy/Handy-Doctor.git
+cd Handy-Doctor/handydoctor-auth
 
 # Install dependencies and dev tools
 make install
@@ -100,18 +96,26 @@ curl http://localhost:8000/health
 
 API docs: `http://localhost:8000/docs`
 
-Open `handydoc_frontend.html` in your browser — it connects to `http://localhost:8000` by default. To change the backend URL, edit `API_BASE` at the top of the `<script>` block.
+Then start the frontend (Node 22 or newer):
+
+```bash
+cd ../frontend
+npm install
+npm run dev        # http://localhost:5173, sends /api to port 8000
+```
 
 ---
 
 ## Project structure
 
+The website is in `frontend/`. The server is in `handydoctor-auth/`; run the server commands in this README from there.
+
 ```
-handydoctor/
+handydoctor-auth/
 ├── app/
 │   ├── auth/               JWT, OAuth, dependencies, password hashing
-│   ├── chat/               ChatSession & ChatMessage models, RAG pipeline
-│   │   └── ai/             pipeline.py, retrieval.py, triage.py
+│   ├── chat/               ChatSession & ChatMessage models, answer pipeline
+│   │   └── ai/             pipeline, redflags, interview, retrieval (library), triage, care
 │   ├── email/              Transactional email via Resend
 │   ├── gdpr/               GDPR deletion worker + APScheduler
 │   ├── middleware/         Sliding-window rate limiting
@@ -124,7 +128,7 @@ handydoctor/
 │   ├── models.py           User, tokens, NotificationPrefs
 │   └── schemas.py          Public Pydantic schemas
 ├── scripts/
-│   ├── ingest/             NHS guideline ingestion pipeline
+│   ├── ingest/             Guideline importer (not connected to the app)
 │   │   ├── sources.py      26 curated NHS/NICE/WHO sources
 │   │   ├── fetcher.py      Async HTTP fetcher
 │   │   ├── parser.py       HTML → clean text
@@ -136,15 +140,15 @@ handydoctor/
 │   ├── deploy.sh           Zero-downtime rolling deployment
 │   ├── generate-keys.sh    RSA key pair generation
 │   └── setup.sh            First-run production setup wizard
-├── migrations/versions/    0001 → 0005 Alembic migrations
-├── tests/                  217 tests, SQLite in-memory, no external services
+├── migrations/versions/    0001 → 0007 Alembic migrations
+├── tests/                  SQLite in-memory, no external services
 ├── nginx/nginx.conf         Production Nginx config (TLS, CSP, rate limits)
 ├── .github/workflows/      ci.yml + deploy.yml
 ├── docker-compose.yml       Development stack
 ├── docker-compose.prod.yml  Production stack
 ├── Dockerfile               Multi-stage production build
 ├── Makefile                 Convenient local commands
-└── handydoc_frontend.html   Single-file SPA frontend
+└── www/                     Built frontend (made by `npm run build` in ../frontend)
 ```
 
 ---
@@ -165,15 +169,9 @@ handydoctor/
 | GDPR deletion | 14-day grace period, data export before wipe |
 | Data export | JSON delivered via email (GDPR Article 20) |
 
-### Chat & RAG (`app/chat/`)
+### Checks (`app/chat/`)
 
-Sessions are persisted with their full message history. The RAG pipeline:
-
-1. **Emergency pre-check** — keyword scan before any network call. Emergencies get an instant 999 response.
-2. **Retrieval** — the user query is embedded and the top-3 most semantically similar NHS/NICE/WHO guideline chunks are fetched from Chroma (or MockRetriever in development).
-3. **Augmentation** — retrieved chunks are injected into the system prompt. The LLM can only cite what was retrieved.
-4. **Generation** — GPT-4o-mini generates a concise, cited response. Falls back to a mock generator if `OPENAI_API_KEY` is not set.
-5. **Triage classification** — the generated text is scanned for severity language ("call 999", "see a GP soon", etc.) to derive the badge.
+Sessions are saved with their full message history. See "How an answer is made" above and the safety layer below.
 
 ### Rate limiting (`app/middleware/`)
 
@@ -239,11 +237,15 @@ Users log a symptom with a 1–10 severity, optional notes and a time. `GET /api
 
 `POST /api/chat/messages/{id}/feedback` with `{"rating": "up" | "down" | null}` rates an assistant answer. Counts appear in `GET /api/admin/stats` as `answer_feedback`, which is a quick signal for retrieval and prompt quality.
 
-### Frontend (`handydoc_frontend.html`)
+### Frontend (`frontend/`)
 
-A single-file SPA (no build step) with Apple-style translucent chrome, spring-driven sheets you can drag to dismiss, and the vector logo (`handydoc_logo.svg`) inlined once as an SVG symbol. Features: live triage demo, symptom check with voice input and read-aloud, answer ratings, printable GP summary, symptom journal with trend chart and a draggable severity slider, **Care nearby** (OpenStreetMap / Overpass for A&E, hospitals, pharmacies and GPs, plus UK postcode search via postcodes.io), past checks with search, profile and privacy controls, light/dark/system theme, and an admin dashboard for superusers. It respects reduced-motion, reduced-transparency and increased-contrast settings.
+Svelte 5 and TypeScript, built with Vite. The build goes to `handydoctor-auth/www`, which nginx serves:
 
-Serve it from any static server (e.g. `python3 -m http.server 3000`). From ports 3000/5500/5173/8080 or `file://` it calls `http://localhost:8000`; otherwise it calls its own origin (nginx in production). Override with `window.HD_API_BASE`.
+```bash
+cd ../frontend && npm ci && npm run build
+```
+
+Each page loads only when it is opened, and the map only when it is used. Checks: `npx svelte-check` and `node --test`. The design is described in [DESIGN.md](./DESIGN.md).
 
 ---
 
@@ -255,13 +257,12 @@ Copy `.env.production.example` to `.env` (development) or `.env.production` (pro
 |---|---|---|
 | `DATABASE_URL` | ✅ | `postgresql+asyncpg://user:pass@host:5432/dbname` |
 | `REDIS_URL` | ✅ | `redis://:password@host:6379/0` |
-| `SECRET_KEY` | ✅ | 64+ char random hex (`python -c "import secrets; print(secrets.token_hex(64))"`) |
 | `RESEND_API_KEY` | ✅ | From [resend.com](https://resend.com) |
 | `FRONTEND_URL` | ✅ | Your production domain, e.g. `https://handydoctor.app` |
 | `ALLOWED_ORIGINS` | ✅ | Comma-separated CORS origins |
 | `GOOGLE_CLIENT_ID` | ☑ | Required for Google login |
 | `GOOGLE_CLIENT_SECRET` | ☑ | Required for Google login |
-| `OPENAI_API_KEY` | ☑ | Required for real RAG generation (falls back to mock otherwise) |
+| `OPENAI_API_KEY` | ☑ | Optional. Without it, answers are the library text and nothing leaves your server |
 | `OPENAI_MODEL` | — | Default: `gpt-4o-mini` |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | — | Default: `15` |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | — | Default: `7` |
@@ -295,13 +296,15 @@ Migration history:
 | `0003` | Chat sessions and messages |
 | `0004` | Notification logs |
 | `0005` | Admin audit event enum values |
+| `0006` | Symptom journal and answer feedback |
+| `0007` | Care levels |
 
 ---
 
 ## Running tests
 
 ```bash
-make test           # 217 tests, SQLite in-memory (no Docker required)
+make test           # all tests, SQLite in-memory (no Docker required)
 make test-cov       # with coverage report → htmlcov/index.html
 make test-fast      # stop on first failure
 ```
@@ -313,16 +316,17 @@ Tests are organised by component:
 | `test_accounts.py` | Registration, login, OAuth, profile, GDPR | Auth flows |
 | `test_gdpr.py` | Deletion worker, data export, anonymisation | GDPR pipeline |
 | `test_rate_limit.py` | Policy resolution, sliding window, middleware | Rate limiter |
-| `test_chat.py` | Session CRUD, RAG pipeline, triage | Chat component |
+| `test_chat.py` | Session CRUD, pipeline, triage | Chat component |
 | `test_notifications.py` | Builder, worker, dedup, preference gating | Notification worker |
 | `test_admin.py` | Auth, stats, user management, audit log | Admin router |
+| `test_regressions.py` | One test per fixed audit finding (`AUDIT.md`) | Safety and security |
 | `test_ingest.py` | Sources, parser, chunker, embedder, pipeline | Ingest pipeline |
 
 ---
 
 ## Indexing NHS guidelines
 
-The RAG pipeline uses a `MockRetriever` by default (keyword-scored, no external dependencies). To enable real semantic search:
+The app does **not** use this yet. It answers from the built-in library, and `ChromaRetriever` in `app/chat/ai/retrieval.py` is only a stub. Check the NHS and NICE content licences before you store their pages.
 
 **1. Start Chroma:**
 ```bash
@@ -348,12 +352,7 @@ python scripts/ingest/run.py --status
 python scripts/ingest/run.py --query "I have a sore throat and fever"
 ```
 
-**5. Swap retriever in `app/chat/ai/pipeline.py`:**
-```python
-# Replace MockRetriever() with:
-from app.chat.ai.retrieval import ChromaRetriever
-retriever=ChromaRetriever()
-```
+**5. To connect it,** finish `ChromaRetriever` and pass it to `run_pipeline` in `app/chat/service.py`.
 
 ---
 
@@ -366,11 +365,11 @@ retriever=ChromaRetriever()
 
 ```bash
 # 1. Clone onto the production server
-git clone https://github.com/your-org/handydoctor.git /opt/handydoctor
-cd /opt/handydoctor
+git clone https://github.com/TheQuietGuy/Handy-Doctor.git /opt/handydoctor
+cd /opt/handydoctor/handydoctor-auth
 
-# 2. Copy the frontend HTML
-cp handydoc_frontend.html www/index.html
+# 2. Build the frontend into www/
+(cd ../frontend && npm ci && npm run build)
 
 # 3. Run the setup wizard (guides through keys, env, TLS, migrations, start)
 chmod +x scripts/*.sh
@@ -390,7 +389,7 @@ Or push to `main` and let the GitHub Actions deploy workflow handle it automatic
 **Backups:**
 ```bash
 # Add to crontab: daily at 03:00
-0 3 * * * /opt/handydoctor/scripts/backup.sh >> /var/log/handydoctor-backup.log 2>&1
+0 3 * * * /opt/handydoctor/handydoctor-auth/scripts/backup.sh >> /var/log/handydoctor-backup.log 2>&1
 ```
 
 ---
@@ -457,8 +456,7 @@ HandyDoctor is a triage assistance tool intended for informational purposes only
 
 - Always seek the advice of a qualified clinician for personal medical decisions
 - In a medical emergency, call 999 (UK) immediately — do not wait for any AI response
-- Guideline content is sourced from publicly available NHS, NICE, and WHO publications and may not reflect the most recent clinical updates
-- The accuracy of responses depends on the currency of indexed guideline content
+- The advice text was written for this project from public NHS pages. It can be out of date and has not been reviewed by a clinician
 
 See [LICENSE](./LICENSE) for the full medical disclaimer.
 
@@ -466,7 +464,7 @@ See [LICENSE](./LICENSE) for the full medical disclaimer.
 
 ## Contributing
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for development setup, coding conventions, and the PR process.
+See [CONTRIBUTING.md](./handydoctor-auth/CONTRIBUTING.md) for development setup, coding conventions, and the PR process.
 
 ## Live demonstration
 

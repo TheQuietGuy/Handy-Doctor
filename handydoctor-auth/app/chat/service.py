@@ -92,6 +92,10 @@ async def delete_session(
 
 
 # ── Messaging ─────────────────────────────────────────────────────────────────
+def _interview_answers(session: ChatSession) -> dict | None:
+    return next((json.loads(m.context) for m in session.messages if m.context), None)
+
+
 async def add_message(
     db: AsyncSession,
     session_id: uuid.UUID,
@@ -124,10 +128,7 @@ async def add_message(
 
     # Interview answers from earlier in this check still apply to follow-ups
     if context is None:
-        for m in session.messages:
-            if m.role == MessageRole.user and m.context:
-                context = json.loads(m.context)
-                break
+        context = _interview_answers(session)
 
     # ── Build history for the LLM ────────────────────────────────────────
     history = [
@@ -200,16 +201,20 @@ async def checkin(
     if session is None:
         return None
 
-    prev = "self_care"
+    prev, prev_reasons = "self_care", ""
     for m in reversed(session.messages):
         if m.role == MessageRole.assistant:
             prev = m.care_level or {"green": "self_care", "amber": "gp", "red": "emergency"}.get(
                 m.severity.value if m.severity else "green", "self_care")
+            prev_reasons = m.triage_reasons or ""
             break
 
-    rules = evaluate(note or "")
+    # Only who and how old: the old warning signs may be gone, but a baby's fever still needs help today.
+    answers = _interview_answers(session) or {}
+    rules = evaluate(note or "", {k: answers[k] for k in ("who", "age_years") if k in answers})
     if status == "better":
-        level = rules.level
+        # Stroke and heart attack symptoms can fade and still need 999, so "better" never cancels one.
+        level = "emergency" if prev == "emergency" else rules.level
     elif status == "same":
         level = care.highest(prev, care.raise_by(prev) if care.rank(prev) < care.rank("gp") else prev)
     else:
@@ -224,7 +229,13 @@ async def checkin(
         reasons.insert(0, {"id": "checkin", "level": level, "source": "HandyDoctor follow-up rule",
                            "reason": f"You said you're {label.lower()} since your last check."})
     body = f"**{lv.label}.** {_CHECKIN_TEXT[status]} {lv.action}"
-    if status == "better":
+    if status == "better" and prev == "emergency":
+        body = ("**Still get checked.** Some emergencies, like a stroke or heart attack, can ease for a while. "
+                "If you haven't been seen yet, call 999. If you have, follow the advice you were given.")
+        if '"crisis"' in prev_reasons or "mood_safety" in prev_reasons:
+            body = ("It's good to hear you're feeling better. If those thoughts come back, call Samaritans on "
+                    "116 123 (free, 24/7), text SHOUT to 85258, or call 999 if you're in danger.")
+    elif status == "better":
         body += "\n\nIf anything new or worrying starts, do another check or call NHS 111."
     body += "\n\n⚕️ This is not a substitute for professional medical advice."
 

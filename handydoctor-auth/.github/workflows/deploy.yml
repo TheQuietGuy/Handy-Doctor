@@ -111,7 +111,7 @@ jobs:
           command_timeout: 10m
           script: |
             set -euo pipefail
-            cd /opt/handydoctor
+            cd /opt/handydoctor/handydoctor-auth
 
             echo "── Pulling latest code (for compose files / scripts) ──"
             git fetch origin main
@@ -179,6 +179,6 @@ jobs:
           username: ${{ secrets.PROD_SSH_USER }}
           key: ${{ secrets.PROD_SSH_PRIVATE_KEY }}
           script: |
-            cd /opt/handydoctor
+            cd /opt/handydoctor/handydoctor-auth
             docker compose -f docker-compose.prod.yml up -d --no-deps api
             echo "Rolled back to last :latest image tag prior to this deploy."

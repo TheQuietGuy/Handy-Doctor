@@ -206,7 +206,7 @@ class TestDataExport:
             headers={"Authorization": f"Bearer {token}"},
         )
         assert resp.status_code == 200
-        assert "sent to" in resp.json()["message"]
+        assert "emailing" in resp.json()["message"]
 
 
 # ════════════════════════════════════════════════════════════════════════════

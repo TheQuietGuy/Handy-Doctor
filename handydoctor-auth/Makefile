@@ -90,7 +90,6 @@ docker-build: ## Build the production image locally (CI parity)
 docker-run: docker-build ## Build and smoke-test the production image
 	docker run --rm \
 		-e DATABASE_URL=sqlite+aiosqlite:///:memory: \
-		-e SECRET_KEY=local-check \
 		-e JWT_PRIVATE_KEY_PATH=/dev/null \
 		-e JWT_PUBLIC_KEY_PATH=/dev/null \
 		handydoctor-api:local \

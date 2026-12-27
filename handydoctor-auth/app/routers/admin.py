@@ -212,25 +212,31 @@ async def list_users(
     stmt = stmt.order_by(User.created_at.desc()).offset(offset).limit(limit)
     users = (await db.execute(stmt)).scalars().all()
 
-    # Enrich with chat session counts and pending-deletion flags
-    out: list[AdminUserOut] = []
-    for u in users:
-        session_count = (
+    ids = [u.id for u in users]
+    counts = dict(
+        (
             await db.execute(
-                select(func.count())
-                .select_from(ChatSession)
-                .where(ChatSession.user_id == u.id)
+                select(ChatSession.user_id, func.count())
+                .where(ChatSession.user_id.in_(ids))
+                .group_by(ChatSession.user_id)
             )
-        ).scalar_one()
-        pending = (
+        )
+        .tuples()
+        .all()
+    )
+    pending = set(
+        (
             await db.execute(
-                select(AccountDeletion).where(
-                    AccountDeletion.user_id == u.id,
+                select(AccountDeletion.user_id).where(
+                    AccountDeletion.user_id.in_(ids),
                     AccountDeletion.cancelled_at.is_(None),
                     AccountDeletion.completed_at.is_(None),
                 )
             )
-        ).scalar_one_or_none()
+        ).scalars()
+    )
+    out: list[AdminUserOut] = []
+    for u in users:
         out.append(
             AdminUserOut(
                 id=u.id,
@@ -242,8 +248,8 @@ async def list_users(
                 is_superuser=u.is_superuser,
                 created_at=u.created_at,
                 last_login_at=u.last_login_at,
-                chat_session_count=session_count,
-                has_pending_deletion=pending is not None,
+                chat_session_count=counts.get(u.id, 0),
+                has_pending_deletion=u.id in pending,
             )
         )
 
@@ -383,7 +389,7 @@ async def list_audit_logs(
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=100),
 ) -> AuditLogListOut:
-    stmt = select(AuditLog)
+    stmt = select(AuditLog, User.email).outerjoin(User, User.id == AuditLog.user_id)
     count_stmt = select(func.count()).select_from(AuditLog)
 
     if event:
@@ -396,17 +402,10 @@ async def list_audit_logs(
     total = (await db.execute(count_stmt)).scalar_one()
 
     stmt = stmt.order_by(AuditLog.occurred_at.desc()).offset(offset).limit(limit)
-    logs = (await db.execute(stmt)).scalars().all()
+    rows = (await db.execute(stmt)).all()
 
-    # Best-effort email lookup (None for erased users — by design)
     out: list[AdminAuditLogOut] = []
-    for log in logs:
-        email = None
-        if log.user_id:
-            user = (
-                await db.execute(select(User.email).where(User.id == log.user_id))
-            ).scalar_one_or_none()
-            email = user
+    for log, email in rows:
         out.append(
             AdminAuditLogOut(
                 id=log.id,
@@ -463,26 +462,23 @@ async def list_deletion_queue(
     include_completed: bool = Query(default=False),
     include_cancelled: bool = Query(default=False),
 ) -> DeletionQueueListOut:
-    stmt = select(AccountDeletion)
+    stmt = select(AccountDeletion, User.email).outerjoin(User, User.id == AccountDeletion.user_id)
     if not include_completed:
         stmt = stmt.where(AccountDeletion.completed_at.is_(None))
     if not include_cancelled:
         stmt = stmt.where(AccountDeletion.cancelled_at.is_(None))
     stmt = stmt.order_by(AccountDeletion.execute_after.asc())
 
-    deletions = (await db.execute(stmt)).scalars().all()
+    # shortcut: shows the 200 soonest, add paging when the queue is ever longer
+    rows = (await db.execute(stmt.limit(200))).all()
 
     out: list[AdminDeletionQueueOut] = []
-    for d in deletions:
-        # user_id stays valid (anonymised, not hard-deleted) until execution
-        user = (
-            await db.execute(select(User.email).where(User.id == d.user_id))
-        ).scalar_one_or_none()
+    for d, email in rows:
         out.append(
             AdminDeletionQueueOut(
                 id=d.id,
                 user_id=d.user_id,
-                user_email=user,
+                user_email=email,
                 requested_at=d.requested_at,
                 execute_after=d.execute_after,
                 cancelled_at=d.cancelled_at,

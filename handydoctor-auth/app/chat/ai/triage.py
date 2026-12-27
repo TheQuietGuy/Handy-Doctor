@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import re
 
+from app.chat.ai.redflags import matches
+
 # ── Emergency terms (trigger 'red' immediately on query) ─────────────────────
 _EMERGENCY_TERMS: list[str] = [
     "chest pain",
@@ -83,8 +85,8 @@ def classify_query(query: str) -> str | None:
     Return 'red' if the query contains emergency terms, else None.
     Called *before* the LLM to fast-path emergencies.
     """
-    lower = query.lower()
-    if any(term in lower for term in _EMERGENCY_TERMS):
+    lower = query.lower().replace("’", "'")
+    if any(matches(re.escape(term), lower) for term in _EMERGENCY_TERMS):
         return "red"
     return None
 
@@ -116,11 +118,3 @@ def classify_response(content: str) -> str:
     if any(re.search(p, lower) for p in _AMBER_PATTERNS):
         return "amber"
     return "green"
-
-
-def severity_badge(severity: str) -> str:
-    return {
-        "green": "✅ Self-care at home",
-        "amber": "⚠️ See a GP soon",
-        "red": "🚨 Call 999 / A&E",
-    }.get(severity, "✅ Self-care at home")

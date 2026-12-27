@@ -15,7 +15,7 @@ from app.auth.password import hash_password
 from app.chat import service
 from app.chat.ai.pipeline import run_pipeline
 from app.chat.ai.retrieval import MockRetriever
-from app.chat.ai.triage import classify_query, classify_response, severity_badge
+from app.chat.ai.triage import classify_query, classify_response
 from app.chat.models import MessageRole
 from app.database import Base, get_db, get_redis
 from app.models import AuthProvider, NotificationPrefs, User
@@ -123,17 +123,6 @@ class TestTriageClassifier:
     def test_response_green_on_no_signals(self):
         assert classify_response("Rest and drink plenty of water.") == "green"
 
-    def test_severity_badge_green(self):
-        assert "Self-care" in severity_badge("green")
-
-    def test_severity_badge_amber(self):
-        assert "GP" in severity_badge("amber")
-
-    def test_severity_badge_red(self):
-        assert "999" in severity_badge("red")
-
-    def test_severity_badge_fallback(self):
-        assert "Self-care" in severity_badge("unknown")
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -159,9 +148,8 @@ class TestMockRetriever:
         assert len(chunks) <= 2
 
     @pytest.mark.asyncio
-    async def test_unknown_query_returns_fallback(self):
-        chunks = await MockRetriever().retrieve("xyzzy frobnicator plugh", top_k=3)
-        assert len(chunks) >= 1
+    async def test_unknown_query_returns_nothing(self):
+        assert await MockRetriever().retrieve("xyzzy frobnicator plugh", top_k=3) == []
 
     @pytest.mark.asyncio
     async def test_chunks_have_required_fields(self):

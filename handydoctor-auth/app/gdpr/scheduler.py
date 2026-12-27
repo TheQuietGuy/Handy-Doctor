@@ -12,12 +12,25 @@ import logging
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
+from app.database import get_redis
 from app.gdpr.worker import run_pending_deletions
 from app.notifications.worker import run_followup_reminders, run_session_summaries
 
 logger = logging.getLogger(__name__)
 
 _scheduler: AsyncIOScheduler | None = None
+
+
+def _one_worker(job, ttl: int):
+    """Every uvicorn worker runs its own scheduler, so without a shared lock each email is sent
+    twice.  `ttl` is just under the job's interval, so only one worker runs each round."""
+
+    async def run() -> None:
+        redis = await get_redis()
+        if await redis.set(f"job:{job.__name__}", 1, nx=True, ex=ttl):
+            await job()
+
+    return run
 
 
 def create_scheduler() -> AsyncIOScheduler:
@@ -32,7 +45,7 @@ def create_scheduler() -> AsyncIOScheduler:
     # Runs every 60 seconds; checks for any deletions whose grace period
     # has expired and executes the wipe.
     _scheduler.add_job(
-        run_pending_deletions,
+        _one_worker(run_pending_deletions, 50),
         trigger=IntervalTrigger(seconds=60),
         id="gdpr_deletion_worker",
         name="GDPR Deletion Worker",
@@ -44,7 +57,7 @@ def create_scheduler() -> AsyncIOScheduler:
 
     # ── Session summary notifications (every 5 minutes) ───────────────────
     _scheduler.add_job(
-        run_session_summaries,
+        _one_worker(run_session_summaries, 280),
         trigger=IntervalTrigger(minutes=5),
         id="session_summary_worker",
         name="Session Summary Notifier",
@@ -56,7 +69,7 @@ def create_scheduler() -> AsyncIOScheduler:
 
     # ── Follow-up reminder notifications (every hour) ─────────────────────
     _scheduler.add_job(
-        run_followup_reminders,
+        _one_worker(run_followup_reminders, 3500),
         trigger=IntervalTrigger(hours=1),
         id="followup_reminder_worker",
         name="Follow-up Reminder Notifier",

@@ -2,6 +2,8 @@
 tests/test_triage_rules.py - red-flag floor, care levels, guided interview, check-ins.
 """
 
+import re
+
 import pytest
 
 from app.chat.ai import care
@@ -171,6 +173,6 @@ async def test_checkin_404_for_other_user(client):  # noqa: F811
 @pytest.mark.asyncio
 async def test_no_adult_doses_for_children():
     r = await run_pipeline("my son has a cold and a temperature", [], context={"who": "child", "age_years": 3})
-    assert "mg" not in r.content and "doses for children" in r.content
+    assert not re.search(r"\d ?mg", r.content) and "doses for children" in r.content
     adult = await run_pipeline("I have a cold and a temperature", [], context={"who": "me", "age_years": 30})
     assert "doses for children" not in adult.content

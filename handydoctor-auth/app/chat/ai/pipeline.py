@@ -17,7 +17,8 @@ User query
    → conversation history (last N turns)
    → user message
 
-4. Generation (OpenAI GPT-4o if key set, otherwise MockGenerator)
+4. Generation (OpenAI if key set, otherwise the guidance library text itself)
+   → with no matching chunk, neither runs: the rules decide and we round up
 
 5. Triage classification (triage.classify_response)
    → derive severity badge from generated content
@@ -29,7 +30,7 @@ Config
 ──────
 Set OPENAI_API_KEY in .env to enable real generation.
 Set OPENAI_MODEL   to override (default: gpt-4o-mini for cost efficiency).
-Leave key unset → MockGenerator (deterministic, no external calls).
+Leave key unset → library answers (deterministic, no external calls).
 """
 
 from __future__ import annotations
@@ -40,13 +41,14 @@ from dataclasses import dataclass, field
 
 from app.chat.ai import care
 from app.chat.ai.redflags import evaluate as evaluate_red_flags
+from app.chat.ai.redflags import infer_age
 from app.chat.ai.retrieval import BaseRetriever, Chunk, MockRetriever
 from app.chat.ai.triage import classify_query, classify_response
 
 logger = logging.getLogger(__name__)
 
 _SYSTEM_PROMPT = """\
-You are HandyDoctor, a medical triage assistant grounded in NHS, WHO, and NICE guidelines.
+You are HandyDoctor, a medical triage assistant grounded in NHS guidance.
 
 RULES:
 1. Base all advice ONLY on the retrieved guideline context provided below.
@@ -130,12 +132,21 @@ def context_summary(ctx: dict | None) -> str:
     out = ", ".join(parts) + "."
     if yes:
         out += " Answered YES to: " + " ".join(yes)
+    if ctx.get("unsure"):
+        out += " NOT SURE about: " + " ".join(QUESTIONS[q].text for q in ctx["unsure"] if q in QUESTIONS)
+    if ctx.get("background"):
+        out += f" Medicines and conditions: {ctx['background']}."
     if no:
         out += " Answered NO to: " + " ".join(no)
     return out
 
 
 # ── Pipeline entry point ──────────────────────────────────────────────────────
+def is_crisis(text: str) -> bool:
+    lower = text.lower().replace("’", "'")
+    return any(t in lower for t in _CRISIS_TERMS) or bool(_CRISIS_RE.search(lower))
+
+
 async def run_pipeline(
     query: str,
     history: list[dict],  # [{"role": "user"|"assistant", "content": "…"}, …]
@@ -149,8 +160,7 @@ async def run_pipeline(
     retriever = retriever or MockRetriever()
 
     # ── 1. Emergency pre-check ────────────────────────────────────────────
-    lower = query.lower().replace("’", "'")
-    if any(t in lower for t in _CRISIS_TERMS) or _CRISIS_RE.search(lower):
+    if is_crisis(query):
         logger.info("pipeline: crisis keywords detected, short-circuiting")
         return AIResponse(
             content=_CRISIS_RESPONSE, severity="red", is_emergency=True, care_level="emergency",
@@ -160,7 +170,8 @@ async def run_pipeline(
 
     # Deterministic red-flag rules over everything the user has said in this check.
     earlier = " ".join(m["content"] for m in history if m.get("role") == "user")
-    rules = evaluate_red_flags(f"{earlier} {query}", context)
+    background = (context or {}).get("background") or ""
+    rules = evaluate_red_flags(f"{earlier} {query}. {background}", context)
     if (context or {}).get("red_flags", {}).get("mood_safety") is True:
         return AIResponse(
             content=_CRISIS_RESPONSE, severity="red", is_emergency=True, care_level="emergency",
@@ -180,21 +191,46 @@ async def run_pipeline(
     logger.debug("pipeline: retrieved %d chunks", len(chunks))
 
     # ── 3. Generate ───────────────────────────────────────────────────────
-    content = await _generate(query, chunks, history, context_summary(context))
-    content = child_safe(content, context)
+    # The guides are for older children and adults: "keep warm, take ibuprofen" is wrong for a baby.
+    age = infer_age(f"{earlier} {query}", context)
+    baby = age is not None and age < 1
+    if not chunks or baby:
+        return _no_guide(rules, context, baby, care.highest(rules.level, *(c.level for c in chunks)))
+    content, model_level = await _generate(query, chunks, history, context_summary(context))
+    content = child_safe(content, {**(context or {}), "age_years": age})
 
     # ── 4. Classify, then apply the rule floor (rules can only raise) ────
-    body = content.split("⚕️")[0]  # the standard disclaimer footer mentions GP/111 on every answer
-    model_level = care.from_response_text(body, classify_response(body))
     final = care.highest(model_level, rules.level)
     if care.rank(final) > care.rank(model_level):
         lv = care.LEVELS[final]
         why = " ".join(r["reason"] for r in rules.reasons if r["level"] == final)
+        # The milder advice still helps, but it must not read as "stay at home".
+        content = content.replace(f"**{care.LEVELS[model_level].label}.**", "**Until you're seen:**")
+        if care.rank(final) >= care.rank("urgent"):
+            content = re.sub(r"^- .*: contact your GP\n", "", content, flags=re.M)  # less urgent than the answer
         content = f"**{lv.label}.** {why} {lv.action}\n\n{content}"
     logger.debug("pipeline: model=%s rules=%s final=%s", model_level, rules.level, final)
 
     return AIResponse(content=content, severity=care.severity_of(final), citations=chunks,
                       care_level=final, reasons=rules.reasons)
+
+
+def _no_guide(rules, context: dict | None, baby: bool, level: str) -> AIResponse:
+    """No guide fits: use the rules alone, round up, and never ask the model to guess."""
+    ctx = context or {}
+    if level == "self_care":
+        mild = ctx.get("severity") == "mild" and ctx.get("duration") in ("today", "1_3_days")
+        level = "pharmacy" if mild and not baby and (ctx.get("age_years") or 0) >= 5 else "gp"
+    lv = care.LEVELS[level]
+    why = " ".join(r["reason"] for r in rules.reasons if r["level"] == level)
+    note = "" if why else "We don't have a guide for this yet, so we've been cautious. "
+    if baby:
+        note += "Don't give a baby any medicine unless a pharmacist, GP or 111 says it's safe. "
+    return AIResponse(
+        content=(f"**{lv.label}.** {why} {note}{lv.action}\n\n"
+                 "Call 111 if you're worried or it gets worse. Call 999 if someone's life is at risk.\n\n"
+                 "⚕️ This is not a substitute for professional medical advice.").replace("  ", " "),
+        severity=lv.severity, care_level=level, reasons=rules.reasons)
 
 
 # ── Child safety: no adult doses in answers about children ────────────────
@@ -211,7 +247,7 @@ def child_safe(content: str, context: dict | None) -> str:
         return content
     age = context.get("age_years")
     is_child = context.get("who") == "child" or (isinstance(age, (int, float)) and age < 16)
-    if not is_child or not _DOSE.search(content):
+    if not is_child or not (_DOSE.search(content) or re.search("paracetamol|ibuprofen", content, re.I)):
         return content
     kept = []
     for para in content.split("\n"):
@@ -223,21 +259,29 @@ def child_safe(content: str, context: dict | None) -> str:
 
 
 # ── Generation ────────────────────────────────────────────────────────────────
-async def _generate(query: str, chunks: list[Chunk], history: list[dict], ctx_text: str = "") -> str:
-    """Try OpenAI; fall back to MockGenerator if key absent or on error."""
+async def _generate(query: str, chunks: list[Chunk], history: list[dict], ctx_text: str = "") -> tuple[str, str]:
+    """(answer, care level): from OpenAI if a key is set, else straight from the guidance library."""
     from app.config import settings
 
+    # Two topics at once ("a cold and a wheeze"): lead with the one that needs help soonest.
+    chunk = max(chunks, key=lambda c: care.rank(c.level))
     api_key = getattr(settings, "openai_api_key", "")
     if api_key:
         try:
             q = f"{query}\n\n[Guided interview] {ctx_text}" if ctx_text else query
-            return await _openai_generate(
+            answer = await _openai_generate(
                 q, chunks, history, api_key, getattr(settings, "openai_model", "gpt-4o-mini")
             )
+            body = answer.split("⚕️")[0]  # the standard footer mentions GP/111 on every answer
+            level = care.from_response_text(body, classify_response(body))
+            if care.rank(level) >= care.rank(chunk.level):
+                return answer, level
+            # Raising only the level would leave "rest at home" under a "Get help today" sign.
+            logger.warning("pipeline: model said %s, guide says %s, using the guide", level, chunk.level)
         except Exception:
-            logger.exception("pipeline: OpenAI call failed, falling back to mock")
+            logger.exception("pipeline: OpenAI call failed, using the guidance library")
 
-    return _mock_generate(query, chunks)
+    return _library_answer(chunk), chunk.level
 
 
 async def _openai_generate(
@@ -271,42 +315,9 @@ async def _openai_generate(
     return resp.choices[0].message.content.strip()
 
 
-def _mock_generate(query: str, chunks: list[Chunk]) -> str:
-    """
-    Deterministic mock generator — uses the retrieved chunks to build
-    a plausible, specific response without any external API call.
-    """
-    if not chunks:
-        return (
-            "Based on your description, I was unable to locate specific guidelines "
-            "that match your query. Please describe your symptoms in more detail, "
-            "or consider contacting NHS 111 for personalised guidance.\n\n"
-            "⚕️ This is not a substitute for professional medical advice."
-        )
-
-    primary = chunks[0]
-
-    # Build a response that incorporates the actual retrieved content
-    intro_map = {
-        "green": "Based on the NHS and NICE guidelines relevant to your symptoms, "
-        "this may be something you can manage safely at home for now.",
-        "amber": "Your symptoms warrant attention from a healthcare professional. "
-        "Based on the relevant NHS guidelines:",
-        "red": "The guidelines indicate this requires prompt medical assessment.",
-    }
-    severity_guess = classify_response(primary.content)
-    intro = intro_map.get(severity_guess, intro_map["green"])
-
-    # Trim the chunk content to a readable length
-    chunk_excerpt = primary.content[:500]
-    if len(primary.content) > 500:
-        chunk_excerpt += "…"
-
-    response = (
-        f"{intro}\n\n"
-        f"{chunk_excerpt}\n\n"
-        f"⚕️ This is not a substitute for professional medical advice. "
-        f"If your symptoms worsen or you are concerned at any point, "
-        f"contact your GP or call NHS 111."
+def _library_answer(chunk: Chunk) -> str:
+    lv = care.LEVELS[chunk.level]
+    return (
+        f"**{lv.label}.** {chunk.content}\n\n"
+        "⚕️ This is not a substitute for professional medical advice. If you're worried at any point, call 111."
     )
-    return response

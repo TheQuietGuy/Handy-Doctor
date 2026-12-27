@@ -29,6 +29,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
 from app.database import Base
+from app.models import _utcnow
 
 
 class MessageRole(enum.StrEnum):
@@ -100,8 +101,10 @@ class ChatMessage(Base):
     feedback: Mapped[str | None] = mapped_column(String(8), nullable=True)
     feedback_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # Set in Python: Postgres now() is fixed per transaction, so a question and its answer
+    # would share one timestamp and could come back in the wrong order.
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+        DateTime(timezone=True), default=_utcnow, server_default=func.now(), nullable=False, index=True
     )
 
     session: Mapped["ChatSession"] = relationship(back_populates="messages")

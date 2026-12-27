@@ -4,9 +4,9 @@ app/auth/dependencies.py — FastAPI dependencies for authentication.
 
 import uuid
 
+import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,11 +14,11 @@ from app.auth.jwt import decode_access_token
 from app.database import get_db
 from app.models import User
 
-_bearer = HTTPBearer(auto_error=True)
+_bearer = HTTPBearer(auto_error=False)  # we raise 401 ourselves; the built-in error is a 403
 
 
 async def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(_bearer),
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
     db: AsyncSession = Depends(get_db),
 ) -> User:
     """
@@ -30,10 +30,12 @@ async def get_current_user(
         detail="Invalid or expired token.",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    if credentials is None:
+        raise exc
     try:
         payload = decode_access_token(credentials.credentials)
         user_id = uuid.UUID(payload["sub"])
-    except (JWTError, ValueError) as err:
+    except (jwt.PyJWTError, ValueError) as err:
         raise exc from err
 
     result = await db.execute(select(User).where(User.id == user_id))

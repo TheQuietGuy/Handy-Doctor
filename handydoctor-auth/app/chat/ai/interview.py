@@ -65,6 +65,9 @@ QUESTIONS: dict[str, Question] = dict([
        "Some symptoms and medicines need extra care in pregnancy.", "NHS: Pregnancy"),
     _q("back_pain_fever", "Do you also have pain in your back or side, or a temperature?", "urgent",
        "Urinary symptoms with back pain or a temperature can be a kidney infection.", "NHS: Kidney infection"),
+    _q("uti_ineligible", "Are you male, pregnant, or using a catheter?", "gp",
+       "Pharmacists can only treat these infections in women aged 16 to 64 who aren't pregnant, so contact a GP.",
+       "NHS: Urinary tract infections"),
     _q("blood_pee", "Is there blood in your pee?", "gp",
        "Blood in your pee should be checked by a GP.", "NHS: Blood in urine"),
     _q("rash_spreading", "Is the redness spreading quickly or hot to touch?", "urgent",
@@ -84,13 +87,13 @@ QUESTIONS: dict[str, Question] = dict([
 ])
 
 CATEGORIES: list[tuple[str, str, list[str]]] = [
-    ("chest", r"chest|heart|palpitat", ["chest_spread", "sweaty_breathless", "breath_rest"]),
+    ("chest", r"chest|\bheart\b|palpitat", ["chest_spread", "sweaty_breathless", "breath_rest"]),
     ("breathing", r"breath|wheez|asthma|cough", ["breath_rest", "blue_lips", "fever", "very_unwell"]),
-    ("head", r"headache|migraine|head|dizz", ["sudden_severe", "stiff_neck", "fast_signs", "head_injury", "fever"]),
-    ("fever", r"fever|temperature|hot|shiver|flu|chills", ["fever", "very_unwell", "rash_glass", "stiff_neck"]),
+    ("head", r"headache|migraine|\bhead\b|dizz", ["sudden_severe", "stiff_neck", "fast_signs", "head_injury", "fever"]),
+    ("fever", r"fever|temperature|\bhot\b|shiver|flu|chills", ["fever", "very_unwell", "rash_glass", "stiff_neck"]),
     ("tummy", r"tummy|stomach|abdom|belly|vomit|diarr|sick|nause", ["lower_right", "cant_keep_fluids", "blood_vomit_poo", "fever", "pregnant"]),
-    ("urinary", r"pee|wee|urin|bladder|cystitis", ["back_pain_fever", "blood_pee", "pregnant"]),
-    ("skin", r"rash|skin|spot|itch|bite|sting|red\b|swell", ["rash_glass", "rash_spreading", "swelling_face", "fever"]),
+    ("urinary", r"\b(pee|peeing|wee|weeing)\b|urin|bladder|cystitis", ["back_pain_fever", "blood_pee", "uti_ineligible"]),
+    ("skin", r"\brash|\bskin|\bspots?\b|itch|bite|\bsting|\bred\b|swell", ["rash_glass", "rash_spreading", "swelling_face", "fever"]),
     ("eye", r"\beyes?\b|vision|sight", ["vision", "head_injury"]),
     ("back", r"back pain|backache|lower back|sciatica", ["numb_legs", "back_pain_fever"]),
     ("mood", r"low mood|depress|anxi|panic|hopeless|can'?t cope|stress", ["mood_safety"]),
@@ -101,9 +104,13 @@ GENERAL = ["fever", "very_unwell"]
 
 def plan(complaint: str, age_years: float | None = None, who: str = "me") -> dict:
     """Return the interview for this complaint (or flag an emergency immediately)."""
+    from app.chat.ai.pipeline import is_crisis
+    from app.chat.ai.triage import classify_query
+
     text = complaint.lower()
     pre = evaluate(complaint, {"age_years": age_years} if age_years is not None else None)
-    if pre.level == "emergency":
+    # Same checks as the answer itself: nobody in danger should have to fill in questions first.
+    if pre.level == "emergency" or is_crisis(complaint) or classify_query(complaint) == "red":
         return {"emergency": True, "category": None, "questions": [], "reasons": pre.reasons}
 
     ids: list[str] = []
@@ -141,3 +148,13 @@ def _for(text: str, who: str) -> str:
     for a, b in _THIRD:
         text = text.replace(a, b)
     return text
+
+
+def answered(ctx: dict | None) -> list[dict]:
+    """The warning-sign answers with the question wording, so a GP can read them."""
+    if not ctx:
+        return []
+    who = ctx.get("who", "me")
+    pairs = [(q, "yes" if v else "no") for q, v in (ctx.get("red_flags") or {}).items()]
+    pairs += [(q, "unsure") for q in ctx.get("unsure") or []]
+    return [{"text": _for(QUESTIONS[q].text, who), "answer": a} for q, a in pairs if q in QUESTIONS]

@@ -118,6 +118,8 @@ async def exchange_google_code(redis: aioredis.Redis, code: str, state: str) -> 
         info_resp.raise_for_status()
         info = info_resp.json()
 
+    if not info.get("email_verified"):
+        raise ValueError("Google has not verified this email address.")
     return OAuthUserInfo(
         sub=info["sub"],
         email=info["email"],

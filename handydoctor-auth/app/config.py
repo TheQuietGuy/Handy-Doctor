@@ -35,17 +35,11 @@ class Settings(BaseSettings):
     email_from: str = "noreply@handydoctor.app"
     email_from_name: str = "HandyDoctor"
 
-    # ── Anthropic (AI chat) ───────────────────────────────────────────────
-    anthropic_api_key: str = ""
-    anthropic_model: str = "claude-haiku-4-5-20251001"
-    chat_max_tokens: int = 600
-
     # ── App ───────────────────────────────────────────────────────────────
     app_name: str = "HandyDoctor"
     frontend_url: str = "http://localhost:3000"
     email_verification_expire_hours: int = 24
     account_deletion_grace_days: int = 14
-    secret_key: str = "change-me"
     allowed_origins: str = "http://localhost:3000"
     trust_proxy: bool = False
     cookie_secure: bool = True  # refresh cookie Secure flag; false only for plain-http local dev

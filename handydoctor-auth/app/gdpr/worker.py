@@ -36,10 +36,13 @@ from datetime import UTC, datetime
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.audit import AuditEvent, AuditLog
+from app.chat.models import ChatMessage, ChatSession
 from app.database import AsyncSessionLocal
 from app.email.sender import send_data_export_email, send_deletion_complete_email
+from app.journal.models import SymptomEntry
 from app.models import (
     AccountDeletion,
     EmailVerification,
@@ -48,6 +51,7 @@ from app.models import (
     RefreshToken,
     User,
 )
+from app.notifications.models import NotificationLog
 
 logger = logging.getLogger(__name__)
 
@@ -131,8 +135,19 @@ async def _wipe_user(user_id: uuid.UUID, deletion_id: uuid.UUID) -> None:
             )
 
         # ── 3. Delete all personal data from child tables ─────────────────
-        #    (ON DELETE CASCADE covers most of these, but we are explicit
-        #     so the intent is clear and testable independently.)
+        #    ON DELETE CASCADE never fires, because the users row is anonymised and kept.
+        #    Every table holding personal data must be listed here.
+        own_chats = select(ChatSession.id).where(ChatSession.user_id == user_id)
+        await db.execute(delete(NotificationLog).where(NotificationLog.user_id == user_id))
+        await db.execute(delete(ChatMessage).where(ChatMessage.session_id.in_(own_chats)))
+        await db.execute(delete(ChatSession).where(ChatSession.user_id == user_id))
+        await db.execute(delete(SymptomEntry).where(SymptomEntry.user_id == user_id))
+        # Keep which events happened, drop the text: it can hold an email address or device name.
+        await db.execute(
+            update(AuditLog)
+            .where(AuditLog.user_id == user_id)
+            .values(detail=None, ip_address=None, user_agent=None)
+        )
         await db.execute(delete(RefreshToken).where(RefreshToken.user_id == user_id))
         await db.execute(delete(EmailVerification).where(EmailVerification.user_id == user_id))
         await db.execute(delete(PasswordResetToken).where(PasswordResetToken.user_id == user_id))
@@ -141,7 +156,7 @@ async def _wipe_user(user_id: uuid.UUID, deletion_id: uuid.UUID) -> None:
         # ── 4. Anonymise the users row ────────────────────────────────────
         #    We do NOT hard-delete because analytics tables may reference
         #    this user_id.  The anonymised row contains no PII.
-        anon_email = _ANON_EMAIL_TEMPLATE.format(uid=str(user_id)[:8])
+        anon_email = _ANON_EMAIL_TEMPLATE.format(uid=user_id)
         await db.execute(
             update(User)
             .where(User.id == user_id)
@@ -243,8 +258,6 @@ async def _build_export_payload(db: AsyncSession, user: User) -> dict:
     )
     audit_rows = audit_result.scalars().all()
 
-    from app.journal.models import SymptomEntry
-
     journal_rows = (
         (
             await db.execute(
@@ -257,7 +270,39 @@ async def _build_export_payload(db: AsyncSession, user: User) -> dict:
         .all()
     )
 
+    chats = (
+        (
+            await db.execute(
+                select(ChatSession)
+                .where(ChatSession.user_id == user.id)
+                .options(selectinload(ChatSession.messages))
+                .order_by(ChatSession.created_at)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
     return {
+        "symptom_checks": [
+            {
+                "title": c.title,
+                "created_at": c.created_at.isoformat(),
+                "messages": [
+                    {
+                        "role": m.role,
+                        "content": m.content,
+                        "care_level": m.care_level,
+                        "answers": json.loads(m.context) if m.context else None,
+                        "feedback": m.feedback,
+                        "feedback_comment": m.feedback_comment,
+                        "created_at": m.created_at.isoformat(),
+                    }
+                    for m in c.messages
+                ],
+            }
+            for c in chats
+        ],
         "symptom_journal": [
             {
                 "symptom": j.symptom,

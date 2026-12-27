@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 # Allow the suite to run without a .env file
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+os.environ["OPENAI_API_KEY"] = ""  # a key in .env must not make the tests call a real model
 
 
 # ── 1. RSA keys ──────────────────────────────────────────────────────────────

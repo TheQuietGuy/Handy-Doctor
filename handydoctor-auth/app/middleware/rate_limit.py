@@ -153,24 +153,3 @@ def _rate_headers(
     if retry_after is not None:
         headers["Retry-After"] = str(retry_after)
     return headers
-
-
-async def check_rate_limit(
-    redis: aioredis.Redis,
-    ip: str,
-    policy: RatePolicy,
-) -> None:
-    """
-    Programmatic rate-limit check for use inside route handlers.
-    Raises HTTPException(429) if the limit is exceeded.
-    """
-    from fastapi import HTTPException, status
-
-    allowed, _, reset_at = await _check_sliding_window(redis, ip, policy)
-    if not allowed:
-        retry_after = max(int(reset_at - time.time()), 1)
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Rate limit exceeded. Retry in {retry_after}s.",
-            headers={"Retry-After": str(retry_after)},
-        )

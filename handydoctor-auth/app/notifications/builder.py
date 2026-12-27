@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from html import escape
 
 from app.chat.models import ChatMessage, ChatSession, MessageRole, Severity
 
@@ -61,7 +62,7 @@ def _first_para(text: str, max_chars: int = 300) -> str:
     paras = [p.strip() for p in text.split("\n\n") if p.strip()]
     if not paras:
         return text[:max_chars]
-    p = paras[0]
+    p = paras[0].replace("**", "")
     return p if len(p) <= max_chars else p[:max_chars].rsplit(" ", 1)[0] + "…"
 
 
@@ -85,7 +86,7 @@ p{{margin:0 0 14px;color:#475569;font-size:.88rem}}
 .ftr{{padding:18px 32px;background:#F8FAFF;border-top:1px solid #EEF2FF;font-size:.7rem;color:#94A3B8;line-height:1.6}}
 </style></head><body>
 <div class="wrap">
-<div class="hdr">🤚 HandyDoctor<span>AI-powered medical triage</span></div>
+<div class="hdr">🤚 HandyDoctor<span>Symptom checks for the UK</span></div>
 <div class="body">{body}</div>
 <div class="ftr">HandyDoctor is not a substitute for professional medical advice.
 Always consult a qualified clinician.<br>
@@ -112,7 +113,7 @@ def build_session_summary(
     for msg in asst_msgs[:3]:
         sev_col = _SEVERITY_COLOUR.get(msg.severity or dominant_sev, "#10B981")
         sev_lbl = _SEVERITY_BADGE.get(msg.severity or dominant_sev, "")
-        cards_html += f"""<div class="card"><p>{_first_para(msg.content)}</p>
+        cards_html += f"""<div class="card"><p>{escape(_first_para(msg.content))}</p>
 <span style="font-size:.7rem;font-weight:700;color:{sev_col}">{sev_lbl}</span></div>"""
 
     cit_html = ""
@@ -123,14 +124,14 @@ def build_session_summary(
             src = c.get("source", "Unknown")
             lnk = f'<a href="{url}" style="text-decoration:none">' if url else ""
             end = "</a>" if url else ""
-            cit_html += f'{lnk}<span class="cit">📄 {src}</span>{end}'
+            cit_html += f'{lnk}<span class="cit">📄 {escape(src)}</span>{end}'
 
     session_date = _fmt_time(session.created_at)
-    first_name = user_name.split()[0]
+    first_name = (user_name.split() or ["there"])[0]
 
     body = f"""<h2>Your consultation summary</h2>
-<p>Hi {first_name}, here's a summary of your session from {session_date}.</p>
-<p><strong style="color:#0F172A">{session.title}</strong></p>
+<p>Hi {escape(first_name)}, here's a summary of your session from {session_date}.</p>
+<p><strong style="color:#0F172A">{escape(session.title)}</strong></p>
 <span class="sev" style="background:{badge_bg};color:{badge_colour}">{badge_text}</span>
 {cards_html}{cit_html}
 <p style="margin-top:18px">If symptoms change or worsen, seek professional advice promptly.</p>
@@ -152,7 +153,7 @@ def build_session_summary(
 
     return NotificationPayload(
         subject=f"Your HandyDoctor summary: {session.title}",
-        html=_base(f"Summary — {session.title}", body, frontend_url),
+        html=_base(f"Summary — {escape(session.title)}", body, frontend_url),
         plain=plain,
     )
 
@@ -168,7 +169,7 @@ def build_followup_reminder(
     badge_text = _SEVERITY_BADGE.get(dominant_sev, "✅ Self-care at home")
     last_ai = next((m for m in reversed(messages) if m.role == MessageRole.assistant), None)
     excerpt = _first_para(last_ai.content) if last_ai else ""
-    first_name = user_name.split()[0]
+    first_name = (user_name.split() or ["there"])[0]
 
     if dominant_sev == Severity.amber:
         urgency = (
@@ -184,12 +185,12 @@ def build_followup_reminder(
         cta_label, cta_url = "New consultation", f"{frontend_url}/#/chat"
 
     body = f"""<h2>Following up on your recent consultation</h2>
-<p>Hi {first_name},</p>
+<p>Hi {escape(first_name)},</p>
 <p>It's been {hours_since} hours since your HandyDoctor consultation about
-<strong style="color:#0F172A">"{session.title}"</strong>. We wanted to check in.</p>
+<strong style="color:#0F172A">"{escape(session.title)}"</strong>. We wanted to check in.</p>
 <div class="card">
 <p style="font-size:.75rem;color:#94A3B8;margin-bottom:6px">Original advice · {badge_text}</p>
-<p>{excerpt}</p></div>
+<p>{escape(excerpt)}</p></div>
 <p>{urgency}</p>
 <p>If you have new or worsening symptoms, start a new consultation for updated guidance.</p>
 <a class="btn" href="{frontend_url}/#checkin&session={session.id}">Tell us how you are now</a>
@@ -211,6 +212,6 @@ In an emergency call 999. For urgent non-emergency advice call NHS 111.</p>"""
 
     return NotificationPayload(
         subject=f"Following up: {session.title}",
-        html=_base(f"Follow-up — {session.title}", body, frontend_url),
+        html=_base(f"Follow-up — {escape(session.title)}", body, frontend_url),
         plain=plain,
     )

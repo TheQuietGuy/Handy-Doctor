@@ -88,7 +88,6 @@ else
     warn "Pay special attention to:"
     warn "  • DATABASE_URL   — set a strong POSTGRES_PASSWORD"
     warn "  • REDIS_URL      — set a strong REDIS_PASSWORD"
-    warn "  • SECRET_KEY     — run: python -c \"import secrets; print(secrets.token_hex(64))\""
     warn "  • RESEND_API_KEY — from https://resend.com"
     warn "  • FRONTEND_URL   — your production domain"
     warn "  • ALLOWED_ORIGINS — your production domain"
@@ -117,10 +116,9 @@ mkdir -p "$ROOT/www"
 if [[ -f "$ROOT/www/index.html" ]]; then
     success "www/index.html already present."
 else
-    warn "Place handydoc_frontend.html at $ROOT/www/index.html"
-    warn "Example:  cp handydoc_frontend.html www/index.html"
+    warn "Build the frontend first:  cd ../frontend && npm ci && npm run build"
     echo ""
-    read -rp "Have you placed the HTML file? (y/N) " confirm
+    read -rp "Have you built it? (y/N) " confirm
     [[ "${confirm,,}" == "y" ]] || error "Please add the frontend HTML before continuing."
 fi
 
@@ -129,28 +127,12 @@ step "5/7  TLS certificate (Let's Encrypt)"
 
 EMAIL=$(grep '^EMAIL_FROM=' "$ROOT/.env.production" | cut -d= -f2 | tr -d '"' | tr -d "'" | sed 's/^noreply@/admin@/')
 
-if [[ -d "/etc/letsencrypt/live/$DOMAIN" ]]; then
-    success "Certificate already exists for $DOMAIN — skipping issuance."
-else
-    info "Starting nginx for ACME challenge..."
-    docker compose -f "$ROOT/docker-compose.prod.yml" up -d nginx certbot
-
-    info "Requesting certificate for $DOMAIN (email: $EMAIL)..."
-    docker compose -f "$ROOT/docker-compose.prod.yml" run --rm certbot \
-        certonly \
-        --webroot \
-        --webroot-path /var/www/certbot \
-        --email "$EMAIL" \
-        --agree-tos \
-        --no-eff-email \
-        --domain "$DOMAIN" \
-        --domain "www.$DOMAIN"
-
-    success "Certificate issued for $DOMAIN"
-
-    info "Reloading nginx with TLS..."
-    docker compose -f "$ROOT/docker-compose.prod.yml" exec nginx nginx -s reload
-fi
+# nginx can't start until the certificate exists, so certbot answers the first check itself on port 80.
+docker compose -f "$ROOT/docker-compose.prod.yml" run --rm -p 80:80 --entrypoint certbot certbot \
+    certonly --standalone --keep-until-expiring --non-interactive \
+    --email "$EMAIL" --agree-tos --no-eff-email \
+    --domain "$DOMAIN" --domain "www.$DOMAIN"
+success "Certificate ready for $DOMAIN"
 
 # ── Step 6: Database migrations ───────────────────────────────────────────────
 step "6/7  Database migrations"

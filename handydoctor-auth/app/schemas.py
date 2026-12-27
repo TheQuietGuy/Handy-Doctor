@@ -4,11 +4,38 @@ app/schemas.py — Pydantic v2 request and response schemas.
 
 import uuid
 from datetime import date, datetime
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+)
+
+from app.models import Gender
 
 
 # ── Shared config ────────────────────────────────────────────────────────────
+def _password_strength(v: str) -> str:
+    errors: list[str] = []
+    if not any(c.isupper() for c in v):
+        errors.append("one uppercase letter")
+    if not any(c.isdigit() for c in v):
+        errors.append("one digit")
+    if not any(c in "!@#$%^&*()-_=+[]{}|;:,.<>?" for c in v):
+        errors.append("one special character")
+    if errors:
+        raise ValueError(f"Password must contain: {', '.join(errors)}.")
+    return v
+
+
+NewPassword = Annotated[str, Field(min_length=8, max_length=72), AfterValidator(_password_strength)]
+
+
 class _ORM(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -19,24 +46,10 @@ class _ORM(BaseModel):
 class RegisterRequest(BaseModel):
     full_name: str = Field(min_length=2, max_length=200)
     email: EmailStr
-    password: str = Field(min_length=8, max_length=72)
+    password: NewPassword
     date_of_birth: date | None = None
-    gender: str | None = None
+    gender: Gender | None = None
     country: str | None = Field(default=None, max_length=100)
-
-    @field_validator("password")
-    @classmethod
-    def password_strength(cls, v: str) -> str:
-        errors: list[str] = []
-        if not any(c.isupper() for c in v):
-            errors.append("one uppercase letter")
-        if not any(c.isdigit() for c in v):
-            errors.append("one digit")
-        if not any(c in "!@#$%^&*()-_=+[]{}|;:,.<>?" for c in v):
-            errors.append("one special character")
-        if errors:
-            raise ValueError(f"Password must contain: {', '.join(errors)}.")
-        return v
 
     @field_validator("full_name")
     @classmethod
@@ -77,11 +90,6 @@ class TokenPair(BaseModel):
     # refresh_token is set in an HttpOnly cookie — not returned in JSON body
 
 
-class RefreshRequest(BaseModel):
-    # The raw refresh token read from the HttpOnly cookie in the router
-    refresh_token: str
-
-
 # ═══════════════════════════════════════════════════════════════════════════
 # USER PROFILE
 # ═══════════════════════════════════════════════════════════════════════════
@@ -105,7 +113,7 @@ class UserOut(_ORM):
 class UpdateProfileRequest(BaseModel):
     full_name: str | None = Field(default=None, min_length=2, max_length=200)
     date_of_birth: date | None = None
-    gender: str | None = None
+    gender: Gender | None = None
     country: str | None = Field(default=None, max_length=100)
 
     @field_validator("full_name")
@@ -121,7 +129,7 @@ class ChangeEmailRequest(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(min_length=1)
-    new_password: str = Field(min_length=8, max_length=72)
+    new_password: NewPassword
     confirm_password: str
 
     @model_validator(mode="after")
@@ -129,20 +137,6 @@ class ChangePasswordRequest(BaseModel):
         if self.new_password != self.confirm_password:
             raise ValueError("new_password and confirm_password must match.")
         return self
-
-    @field_validator("new_password")
-    @classmethod
-    def password_strength(cls, v: str) -> str:
-        errors: list[str] = []
-        if not any(c.isupper() for c in v):
-            errors.append("one uppercase letter")
-        if not any(c.isdigit() for c in v):
-            errors.append("one digit")
-        if not any(c in "!@#$%^&*()-_=+[]{}|;:,.<>?" for c in v):
-            errors.append("one special character")
-        if errors:
-            raise ValueError(f"Password must contain: {', '.join(errors)}.")
-        return v
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -171,7 +165,7 @@ class ForgotPasswordRequest(BaseModel):
 
 class ResetPasswordRequest(BaseModel):
     token: str = Field(min_length=32)
-    new_password: str = Field(min_length=8, max_length=72)
+    new_password: NewPassword
     confirm_password: str
 
     @model_validator(mode="after")
@@ -185,22 +179,13 @@ class ResetPasswordRequest(BaseModel):
 # ACCOUNT DELETION  (FR-ACC-04)
 # ═══════════════════════════════════════════════════════════════════════════
 class RequestDeletionRequest(BaseModel):
-    current_password: str = Field(min_length=1)
+    current_password: str = ""  # Google accounts have none
 
 
 class DeletionStatusOut(_ORM):
     requested_at: datetime
     execute_after: datetime
     cancelled_at: datetime | None
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# GOOGLE OAUTH
-# ═══════════════════════════════════════════════════════════════════════════
-class OAuthCallbackQuery(BaseModel):
-    code: str
-    state: str
-    device_hint: str | None = None
 
 
 # ═══════════════════════════════════════════════════════════════════════════

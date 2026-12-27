@@ -121,7 +121,6 @@ jobs:
         env:
           DATABASE_URL: postgresql+asyncpg://testuser:testpass@localhost:5432/handydoctor_test
           REDIS_URL: redis://localhost:6379/0
-          SECRET_KEY: ci-test-secret-key-not-for-production
           RESEND_API_KEY: re_test_dummy_key
           FRONTEND_URL: http://localhost:3000
         run: |
@@ -237,7 +236,6 @@ jobs:
         run: |
           docker run --rm \
             -e DATABASE_URL=sqlite+aiosqlite:///:memory: \
-            -e SECRET_KEY=ci-check \
             -e JWT_PRIVATE_KEY_PATH=/dev/null \
             -e JWT_PUBLIC_KEY_PATH=/dev/null \
             handydoctor-api:ci-${{ github.sha }} \

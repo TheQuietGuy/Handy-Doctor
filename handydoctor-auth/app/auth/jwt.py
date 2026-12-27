@@ -14,7 +14,7 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from jose import JWTError, jwt
+import jwt
 
 from app.config import settings
 
@@ -35,7 +35,7 @@ def create_access_token(user_id: uuid.UUID) -> str:
 def decode_access_token(token: str) -> dict:
     """
     Decode and validate a JWT.
-    Raises jose.JWTError on any failure (expired, bad signature, wrong type).
+    Raises jwt.PyJWTError on any failure (expired, bad signature, wrong type).
     """
     payload = jwt.decode(
         token,
@@ -43,14 +43,8 @@ def decode_access_token(token: str) -> dict:
         algorithms=[settings.jwt_algorithm],
     )
     if payload.get("type") != "access":
-        raise JWTError("Token type is not 'access'.")
+        raise jwt.InvalidTokenError("Token type is not 'access'.")
     return payload
-
-
-def get_user_id_from_token(token: str) -> uuid.UUID:
-    """Convenience wrapper — returns the UUID from a valid access token."""
-    payload = decode_access_token(token)
-    return uuid.UUID(payload["sub"])
 
 
 # ── Refresh tokens ───────────────────────────────────────────────────────────
@@ -61,12 +55,8 @@ def generate_refresh_token() -> tuple[str, str]:
     token_hash — stored in the database.
     """
     raw = secrets.token_urlsafe(32)  # 256 bits of entropy
-    hashed = _hash_token(raw)
+    hashed = hash_token(raw)
     return raw, hashed
-
-
-def hash_refresh_token(raw: str) -> str:
-    return _hash_token(raw)
 
 
 def refresh_token_expires_at() -> datetime:
@@ -80,10 +70,10 @@ def generate_url_token() -> tuple[str, str]:
     Uses 32 random bytes → 43-char URL-safe base64 string.
     """
     raw = secrets.token_urlsafe(32)
-    hashed = _hash_token(raw)
+    hashed = hash_token(raw)
     return raw, hashed
 
 
 # ── Internal ─────────────────────────────────────────────────────────────────
-def _hash_token(raw: str) -> str:
+def hash_token(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
